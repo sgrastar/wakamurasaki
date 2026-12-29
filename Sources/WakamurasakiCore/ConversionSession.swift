@@ -54,6 +54,12 @@ public struct KeyActionResult: Equatable, Sendable {
     public let committedText: String?
     /// Current marked text / candidate UI state after processing
     public let renderState: SessionRenderState
+
+    public init(handled: Bool, committedText: String?, renderState: SessionRenderState) {
+        self.handled = handled
+        self.committedText = committedText
+        self.renderState = renderState
+    }
 }
 
 /// Pure-Swift interactive IME session coordinating:
@@ -68,12 +74,22 @@ public final class ConversionSession {
     public let userDictionary: UserDictionary
     public let systemDictionary: SystemDictionary?
     public var beamWidth: Int = 5
+    /// Enables real-time Live Conversion + live candidate list while typing in `.composing`.
+    public var liveConversionEnabled: Bool = true
+    public var liveBeamWidth: Int = 3
 
     public private(set) var inputMode: InputMode = .japanese
     public private(set) var composer = RomajiComposer()
 
     // Rolling internal left-context buffer (used alongside client app's surrounding text)
     private var rollingContext: String = ""
+
+    // Cached live-conversion results during `.composing` so consonant keystrokes do zero redundant inference
+    private var lastLiveReadingKata: String = ""
+    private var lastLiveContext: String = ""
+    private var liveCandidates: [ZenzCandidate] = []
+    private var liveConvertedPrefix: String = ""
+    private var livePendingTail: String = ""
 
     // Active `.converting` state
     private var isConverting: Bool = false
@@ -107,12 +123,21 @@ public final class ConversionSession {
 
     public func reset() {
         composer.clear()
+        clearLiveConversionCache()
         isConverting = false
         convertingHiraganaChars.removeAll()
         activeClauseLength = 0
         activeClauseWasResized = false
         candidates.removeAll()
         selectedIndex = 0
+    }
+
+    private func clearLiveConversionCache() {
+        lastLiveReadingKata = ""
+        lastLiveContext = ""
+        liveCandidates.removeAll(keepingCapacity: true)
+        liveConvertedPrefix = ""
+        livePendingTail = ""
     }
 
     /// Commits any in-progress marked text (e.g. when focus changes or user clicks elsewhere).
@@ -124,6 +149,14 @@ public final class ConversionSession {
             return text.isEmpty ? nil : text
         }
         if !composer.isEmpty {
+            if liveConversionEnabled {
+                refreshLiveConversionIfNeeded()
+                let committed = currentLiveTopText()
+                recordLiveCommitLearning(surface: liveConvertedPrefix)
+                appendRollingContext(committed)
+                reset()
+                return committed.isEmpty ? nil : committed
+            }
             let text = composer.hiraganaString(finalizeTrailingN: true)
             appendRollingContext(text)
             reset()
@@ -150,6 +183,34 @@ public final class ConversionSession {
         }
 
         if !composer.isEmpty {
+            if liveConversionEnabled {
+                refreshLiveConversionIfNeeded()
+                let isCursorAtEnd = (composer.rawCursor == composer.entries.count)
+                if isCursorAtEnd && !liveConvertedPrefix.isEmpty {
+                    let display = liveConvertedPrefix + livePendingTail
+                    return SessionRenderState(
+                        mode: inputMode,
+                        phase: .composing,
+                        markedText: display,
+                        activeRangeUTF16: NSRange(location: 0, length: display.utf16.count),
+                        cursorUTF16: display.utf16.count,
+                        candidates: liveCandidates,
+                        selectedCandidateIndex: 0
+                    )
+                } else {
+                    let (text, cursor) = composer.composedDisplay(finalizeTrailingN: false)
+                    return SessionRenderState(
+                        mode: inputMode,
+                        phase: .composing,
+                        markedText: text,
+                        activeRangeUTF16: NSRange(location: 0, length: text.utf16.count),
+                        cursorUTF16: cursor,
+                        candidates: liveCandidates,
+                        selectedCandidateIndex: 0
+                    )
+                }
+            }
+
             let (text, cursor) = composer.composedDisplay(finalizeTrailingN: false)
             return SessionRenderState(
                 mode: inputMode,
@@ -211,6 +272,32 @@ public final class ConversionSession {
         }
     }
 
+    /// Directly selects and commits a candidate by index (`0..<candidates.count`),
+    /// supporting mouse clicks in `CandidatePanel` during BOTH `.composing` (Live Conversion) and `.converting`.
+    public func commitCandidate(at index: Int) -> KeyActionResult {
+        if isConverting {
+            guard index >= 0 && index < candidates.count else {
+                return KeyActionResult(handled: false, committedText: nil, renderState: currentRenderState())
+            }
+            selectedIndex = index
+            let committed = commitActiveClauseAndAdvance()
+            return KeyActionResult(handled: true, committedText: committed, renderState: currentRenderState())
+        }
+        if !composer.isEmpty && liveConversionEnabled {
+            refreshLiveConversionIfNeeded()
+            guard index >= 0 && index < liveCandidates.count else {
+                return KeyActionResult(handled: false, committedText: nil, renderState: currentRenderState())
+            }
+            let chosen = liveCandidates[index].surface
+            recordLiveCommitLearning(surface: chosen)
+            let committed = chosen + livePendingTail
+            appendRollingContext(committed)
+            reset()
+            return KeyActionResult(handled: true, committedText: committed, renderState: currentRenderState())
+        }
+        return KeyActionResult(handled: false, committedText: nil, renderState: currentRenderState())
+    }
+
     // MARK: - Idle State
 
     private func handleWhileIdle(_ command: KeyCommand) -> KeyActionResult {
@@ -243,8 +330,16 @@ public final class ConversionSession {
 
         case .space(let shiftHeld):
             if shiftHeld {
-                // Shift+Space commits current reading + inserts half-width space ("入力中も変換中も半角スペースを入れられる")
-                let committed = composer.hiraganaString(finalizeTrailingN: true) + " "
+                // Shift+Space commits current text + inserts half-width space ("入力中も変換中も半角スペースを入れられる")
+                let baseText: String
+                if liveConversionEnabled {
+                    refreshLiveConversionIfNeeded()
+                    baseText = currentLiveTopText()
+                    recordLiveCommitLearning(surface: liveConvertedPrefix)
+                } else {
+                    baseText = composer.hiraganaString(finalizeTrailingN: true)
+                }
+                let committed = baseText + " "
                 appendRollingContext(committed)
                 reset()
                 return KeyActionResult(handled: true, committedText: committed, renderState: currentRenderState())
@@ -254,14 +349,34 @@ public final class ConversionSession {
                 composer.insert(" ", forceLiteralASCII: true)
                 return KeyActionResult(handled: true, committedText: nil, renderState: currentRenderState())
             }
+            let advanceToSecond = liveConversionEnabled && !liveCandidates.isEmpty
             beginConversion()
+            if advanceToSecond && candidates.count > 1 {
+                selectNextCandidate()
+            }
             return KeyActionResult(handled: true, committedText: nil, renderState: currentRenderState())
 
-        case .tab:
+        case .tab(let shiftHeld):
+            let advance = liveConversionEnabled && !liveCandidates.isEmpty
             beginConversion()
+            if advance && candidates.count > 1 {
+                if shiftHeld {
+                    selectPreviousCandidate()
+                } else {
+                    selectNextCandidate()
+                }
+            }
             return KeyActionResult(handled: true, committedText: nil, renderState: currentRenderState())
 
         case .enter:
+            if liveConversionEnabled {
+                refreshLiveConversionIfNeeded()
+                let text = currentLiveTopText()
+                recordLiveCommitLearning(surface: liveConvertedPrefix)
+                appendRollingContext(text)
+                reset()
+                return KeyActionResult(handled: true, committedText: text, renderState: currentRenderState())
+            }
             let text = composer.hiraganaString(finalizeTrailingN: true)
             appendRollingContext(text)
             reset()
@@ -306,7 +421,11 @@ public final class ConversionSession {
             return KeyActionResult(handled: true, committedText: nil, renderState: currentRenderState())
 
         case .moveDown:
+            let advanceToSecond = liveConversionEnabled && !liveCandidates.isEmpty
             beginConversion()
+            if advanceToSecond && candidates.count > 1 {
+                selectNextCandidate()
+            }
             return KeyActionResult(handled: true, committedText: nil, renderState: currentRenderState())
 
         case .moveUp:
@@ -465,6 +584,98 @@ public final class ConversionSession {
 
     private func rebuildCandidatesForActiveClause(allowTypoRescue: Bool) {
         let activeHira = String(convertingHiraganaChars.prefix(activeClauseLength))
+        candidates = computeCandidates(
+            forHiragana: activeHira,
+            rawRomajiForFallback: (activeClauseLength == convertingHiraganaChars.count) ? composer.rawString : "",
+            beamCount: beamWidth,
+            allowTypoRescue: allowTypoRescue && (activeClauseLength == convertingHiraganaChars.count),
+            isResizedClause: activeClauseWasResized
+        )
+        selectedIndex = 0
+    }
+
+    private func refreshLiveConversionIfNeeded() {
+        guard !composer.isEmpty else {
+            clearLiveConversionCache()
+            return
+        }
+        if composer.entries.allSatisfy(\.isLiteralASCII) {
+            let raw = composer.rawString
+            liveConvertedPrefix = raw
+            livePendingTail = ""
+            lastLiveReadingKata = ""
+            liveCandidates = [ZenzCandidate(surface: raw, score: 10.0, source: .fallback)]
+            return
+        }
+
+        let finalizeN = composer.entries.count >= 2
+        let segs = composer.segments(finalizeTrailingN: finalizeN)
+
+        var pendingTailCount = 0
+        for seg in segs.reversed() {
+            if seg.isPendingRomaji {
+                pendingTailCount += 1
+            } else {
+                break
+            }
+        }
+
+        let confirmedSegs = segs.dropLast(pendingTailCount)
+        let tailSegs = segs.suffix(pendingTailCount)
+        livePendingTail = tailSegs.map(\.hiragana).joined()
+
+        let confirmedHira = confirmedSegs.map(\.hiragana).joined()
+        let confirmedKata = confirmedSegs.map(\.katakana).joined()
+
+        guard !confirmedKata.isEmpty else {
+            liveConvertedPrefix = ""
+            lastLiveReadingKata = ""
+            liveCandidates = []
+            return
+        }
+
+        if confirmedKata == lastLiveReadingKata && rollingContext == lastLiveContext && !liveCandidates.isEmpty {
+            liveConvertedPrefix = liveCandidates[0].surface
+            return
+        }
+
+        let computed = computeCandidates(
+            forHiragana: confirmedHira,
+            rawRomajiForFallback: pendingTailCount == 0 ? composer.rawString : "",
+            beamCount: max(2, liveBeamWidth),
+            allowTypoRescue: pendingTailCount == 0,
+            isResizedClause: false
+        )
+        lastLiveReadingKata = confirmedKata
+        lastLiveContext = rollingContext
+        liveCandidates = computed
+        liveConvertedPrefix = computed.first?.surface ?? confirmedHira
+    }
+
+    private func currentLiveTopText() -> String {
+        if liveConvertedPrefix.isEmpty {
+            return composer.hiraganaString(finalizeTrailingN: true)
+        }
+        return liveConvertedPrefix + livePendingTail
+    }
+
+    private func recordLiveCommitLearning(surface: String) {
+        guard !lastLiveReadingKata.isEmpty, !surface.isEmpty else { return }
+        learningStore.record(
+            readingKatakana: lastLiveReadingKata,
+            surface: surface,
+            leftContext: rollingContext,
+            wasRangeAdjusted: false
+        )
+    }
+
+    private func computeCandidates(
+        forHiragana activeHira: String,
+        rawRomajiForFallback: String,
+        beamCount: Int,
+        allowTypoRescue: Bool,
+        isResizedClause: Bool
+    ) -> [ZenzCandidate] {
         let activeKata = RomajiComposer.hiraganaToKatakana(activeHira)
 
         var merged: [ZenzCandidate] = []
@@ -476,8 +687,14 @@ public final class ConversionSession {
             merged.append(cand)
         }
 
+        // 0. Built-in directional arrow & symbol groups (e.g. "->" / "ー>" -> →, ↑, ↓, ←)
+        if let symbolGroup = Self.specialSymbolCandidates(for: activeKata) {
+            for (offset, sym) in symbolGroup.enumerated() {
+                appendCandidate(ZenzCandidate(surface: sym, score: 60.0 - Float(offset) * 0.1, source: .systemDictionary))
+            }
+        }
+
         // 1. Direct User Dictionary matches (exact reading or `姓 + 名` full-name pair).
-        // If multiple dictionary entries share the same reading, sort by recent history preference while keeping dictionary entries #1!
         let historyList = learningStore.lookup(readingKatakana: activeKata, leftContext: rollingContext)
         let historyScores = Dictionary(uniqueKeysWithValues: historyList.map { ($0.surface, $0.score) })
 
@@ -489,7 +706,7 @@ public final class ConversionSession {
             appendCandidate(dictCand)
         }
 
-        // 1b. High-confidence phrase-embedded User Dictionary compounds (e.g. "たかなしゆうたさんにれんらく" -> "小鳥遊悠太さんに連絡")
+        // 1b. High-confidence phrase-embedded User Dictionary compounds
         var compoundCandidates: [(candidate: ZenzCandidate, highConfidence: Bool, neuralScore: Float)] = []
         for plan in userDictionary.planEmbeddedCompounds(in: activeKata, maxPlans: 2) {
             let (stitched, neuralScore) = synthesizeDictionaryCompound(plan)
@@ -497,8 +714,7 @@ public final class ConversionSession {
             compoundCandidates.append((cand, plan.highConfidence, neuralScore))
         }
 
-        // Also check typo-rescued readings (e.g. "sanni"/"sanno" after a person name -> "さんに"/"さんの") with UserDictionary compounds!
-        if allowTypoRescue && activeClauseLength == convertingHiraganaChars.count {
+        if allowTypoRescue {
             let bestPrimaryCompoundNeural = compoundCandidates.map(\.neuralScore).max() ?? -10.0
             let rawLower = composer.rawString.lowercased()
             let hasHonorificTwoNSlip = rawLower.contains("sanni") || rawLower.contains("sanno")
@@ -538,9 +754,8 @@ public final class ConversionSession {
             appendCandidate(learned)
         }
 
-        // 2. If converting a full phrase that starts with a previously Shift+Arrow learned prefix,
-        // synthesize `learnedPrefixSurface + neural(remainder)` right near the top!
-        if !activeClauseWasResized,
+        // 2b. Previously Shift+Arrow range-learned prefix synthesis
+        if !isResizedClause,
            let split = learningStore.longestLearnedRangePrefix(in: activeKata, leftContext: rollingContext) {
             let tailSurface: String
             if let engine {
@@ -561,20 +776,20 @@ public final class ConversionSession {
         // 3. Hybrid Neural (`zenz-v3.5-xsmall`) + `SystemDictionary` (Mozc 480k readings)
         let sysEntries = systemDictionary?.lookup(readingKatakana: activeKata, limit: 16) ?? []
         var primaryBestNeuralScore: Float = -10.0
+        var primaryBestNeuralSurface: String = ""
 
         if let engine {
             let neural = engine.generateCandidates(
                 readingKatakana: activeKata,
                 leftContext: rollingContext,
-                beamWidth: beamWidth
+                beamWidth: beamCount
             )
             if let first = neural.first {
                 primaryBestNeuralScore = first.score
+                primaryBestNeuralSurface = first.surface
             }
 
             if !sysEntries.isEmpty && !SystemDictionary.hiraganaPreferredReadings.contains(activeKata) {
-                // Single-word / known-reading hybrid reranking:
-                // Score top dictionary entries in context with zenz-v3.5 and combine with Mozc prior cost!
                 let topSys = Array(sysEntries.prefix(8))
                 var neuralScoreMap: [String: Float] = [:]
                 for nc in neural {
@@ -628,14 +843,11 @@ public final class ConversionSession {
                         }
                     }
                 }
-                // Append remaining dictionary candidates (e.g. additional single kanji / homophones)
                 for extra in sysEntries.dropFirst(8) {
                     let dictScore = -5.0 - Float(extra.cost) / 10000.0
                     appendCandidate(ZenzCandidate(surface: extra.surface, score: dictScore, source: .systemDictionary))
                 }
             } else {
-                // Multi-word phrase / sentence mode:
-                // Check if zenz-v3.5 left a >=3-kana content noun unconverted in Hiragana (e.g. "高いこころざしを持つ" -> "高い志を持つ")
                 if let repaired = repairUnconvertedVocabularySpan(in: neural) {
                     appendCandidate(repaired)
                 }
@@ -658,8 +870,8 @@ public final class ConversionSession {
                 }
             }
 
-            // 4. Typo-rescue alternate readings (only when converting full buffer from composer)
-            if allowTypoRescue && activeClauseLength == convertingHiraganaChars.count {
+            // 4. Typo-rescue alternate readings
+            if allowTypoRescue {
                 let rescueReadings = composer.typoRescueReadings(primaryKatakana: activeKata)
                 var rescueCandidates: [ZenzCandidate] = []
                 for altKata in rescueReadings {
@@ -686,15 +898,63 @@ public final class ConversionSession {
             }
         }
 
-        // 5. Utility / phonetic fallbacks (Hiragana, Katakana, Raw ASCII if whole buffer)
-        appendCandidate(ZenzCandidate(surface: activeHira, score: -10.0, source: .fallback))
-        appendCandidate(ZenzCandidate(surface: activeKata, score: -11.0, source: .fallback))
-        if activeClauseLength == convertingHiraganaChars.count && !composer.rawString.isEmpty {
-            appendCandidate(ZenzCandidate(surface: composer.rawString, score: -12.0, source: .fallback))
+        // 5. Utility / phonetic fallbacks & <=3-character Hiragana/Katakana promotion:
+        // For short readings up to 3 kana characters (e.g. "ほしな", "はし", "テスト", "と"):
+        // - If length == 1 (e.g. particles "と", "か", "は") and neither UserDictionary/History nor strong context neural (> -0.35) claimed #1,
+        //   place Hiragana at #1 so single-kana typing in Live Conversion doesn't unexpectedly turn particles into obscure single Kanji!
+        // - Place Hiragana & Katakana right at the top (#2 and #3, right after #1) so pressing Space once/twice immediately reaches them!
+        let kanaCharCount = activeHira.count
+        let containsHiragana = activeHira.contains(where: Self.isHiragana)
+        if kanaCharCount <= 3 && containsHiragana {
+            let singleKanaParticles: Set<String> = [
+                "は", "が", "を", "に", "で", "と", "も", "の", "か", "や", "へ", "ね", "よ", "な", "わ"
+            ]
+            let originalTop = merged.first
+            let firstSource = originalTop?.source
+            let hasExplicitUserOrHistoryTop = (firstSource == .userDictionary || firstSource == .history)
+            let neuralStronglyPrefersKanji = !singleKanaParticles.contains(activeHira)
+                && !primaryBestNeuralSurface.isEmpty
+                && primaryBestNeuralSurface != activeHira
+                && primaryBestNeuralSurface != activeKata
+                && primaryBestNeuralScore >= -0.08
+            let promoteHiraganaToFirst = (kanaCharCount == 1)
+                && !hasExplicitUserOrHistoryTop
+                && !neuralStronglyPrefersKanji
+
+            let hiraCand = ZenzCandidate(surface: activeHira, score: -1.0, source: .fallback)
+            let kataCand = ZenzCandidate(surface: activeKata, score: -1.1, source: .fallback)
+
+            if promoteHiraganaToFirst || originalTop == nil {
+                merged.removeAll { $0.surface == activeHira || $0.surface == activeKata }
+                var reordered: [ZenzCandidate] = [hiraCand]
+                if activeKata != activeHira {
+                    reordered.append(kataCand)
+                }
+                reordered.append(contentsOf: merged)
+                merged = reordered
+            } else if let topOne = originalTop {
+                // Keep #1 (e.g. "保科", "橋", "テスト", or learned "と"), and insert Hiragana & Katakana right at #2 / #3!
+                merged.removeAll { $0.surface == topOne.surface || $0.surface == activeHira || $0.surface == activeKata }
+                var reordered: [ZenzCandidate] = [topOne]
+                if topOne.surface != activeHira {
+                    reordered.append(hiraCand)
+                }
+                if topOne.surface != activeKata && activeKata != activeHira {
+                    reordered.append(kataCand)
+                }
+                reordered.append(contentsOf: merged)
+                merged = reordered
+            }
+        } else {
+            appendCandidate(ZenzCandidate(surface: activeHira, score: -10.0, source: .fallback))
+            appendCandidate(ZenzCandidate(surface: activeKata, score: -11.0, source: .fallback))
         }
 
-        candidates = merged
-        selectedIndex = 0
+        if !rawRomajiForFallback.isEmpty && !merged.contains(where: { $0.surface == rawRomajiForFallback }) {
+            merged.append(ZenzCandidate(surface: rawRomajiForFallback, score: -12.0, source: .fallback))
+        }
+
+        return merged
     }
 
     private func synthesizeDictionaryCompound(_ plan: UserDictionary.CompoundPlan) -> (surface: String, neuralScore: Float) {
@@ -806,6 +1066,19 @@ public final class ConversionSession {
     private static func isHiragana(_ ch: Character) -> Bool {
         guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
         return s.value >= 0x3041 && s.value <= 0x3096
+    }
+
+    private static func specialSymbolCandidates(for readingKatakana: String) -> [String]? {
+        switch readingKatakana {
+        case "ー>", "ー＞", "->":
+            return ["→", "↑", "↓", "←", "⇒", "⇑", "⇓", "⇐", "↔"]
+        case "<ー", "＜ー", "<-":
+            return ["←", "→", "↑", "↓", "⇐", "⇒", "⇑", "⇓", "↔"]
+        case "=＞", "=>":
+            return ["⇒", "→", "⇑", "⇓", "⇐", "⇔"]
+        default:
+            return nil
+        }
     }
 
     private func selectNextCandidate() {

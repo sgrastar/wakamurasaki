@@ -94,7 +94,7 @@ public struct RomajiComposer: Sendable {
     @discardableResult
     public mutating func deleteBackwardSegment() -> Bool {
         guard rawCursor > 0 else { return false }
-        let segs = segments(finalizeTrailingN: false)
+        let segs = segments(finalizeTrailingN: false, allowTransposition: false)
         if let seg = segs.last(where: { $0.rawRange.lowerBound < rawCursor }) {
             let removeStart = seg.rawRange.lowerBound
             let removeEnd = min(seg.rawRange.upperBound, rawCursor)
@@ -107,11 +107,9 @@ public struct RomajiComposer: Sendable {
     }
 
     /// Moves cursor left by one parsed segment (standard `Left Arrow`).
-    /// Notice: for `"kto"` -> segments `["k", "と"]`, moving left from end lands at index 1 (`"k|to"`),
-    /// so typing `"o"` seamlessly produces `"こと"`!
     public mutating func moveCursorLeftSegment() {
         guard rawCursor > 0 else { return }
-        let segs = segments(finalizeTrailingN: false)
+        let segs = segments(finalizeTrailingN: false, allowTransposition: false)
         if let seg = segs.last(where: { $0.rawRange.lowerBound < rawCursor }) {
             rawCursor = seg.rawRange.lowerBound
         } else {
@@ -123,7 +121,7 @@ public struct RomajiComposer: Sendable {
     /// Moves cursor right by one parsed segment (standard `Right Arrow`).
     public mutating func moveCursorRightSegment() {
         guard rawCursor < entries.count else { return }
-        let segs = segments(finalizeTrailingN: false)
+        let segs = segments(finalizeTrailingN: false, allowTransposition: false)
         if let seg = segs.first(where: { $0.rawRange.upperBound > rawCursor }) {
             rawCursor = seg.rawRange.upperBound
         } else {
@@ -289,44 +287,181 @@ public struct RomajiComposer: Sendable {
 
     // MARK: - Core Romaji Parser
 
-    public func segments(finalizeTrailingN: Bool) -> [KanaSegment] {
+    private struct WorkingEntry {
+        var character: Character
+        var isLiteralASCII: Bool
+        var rawStart: Int
+        var rawEnd: Int
+    }
+
+    /// Non-destructively repairs reversed keystroke orders around stranded consonants
+    /// (e.g. `"ot" -> "to" (と)`, `"ak" -> "ka" (か)`, `"ok" -> "ko" (こ)`, `"otki" -> "toki" (とき)`,
+    /// `"koot" -> "koto" (こと)`, `"deus" -> "desu" (です)`, `"ykou" -> "kyou" (きょう)`)
+    /// without mutating `entries`, so continuing `"o" -> "ot" -> "oto" (音)` or `"otsukare" (お疲れ)` works untouched.
+    private func normalizedWorkingEntries(finalizeTrailing: Bool, allowTransposition: Bool) -> [WorkingEntry] {
+        var items = entries.enumerated().map { idx, e in
+            WorkingEntry(character: e.character, isLiteralASCII: e.isLiteralASCII, rawStart: idx, rawEnd: idx + 1)
+        }
+        guard allowTransposition, items.count >= 2 else { return items }
+
+        let pureVowels: Set<Character> = ["a", "i", "u", "e", "o"]
+
+        func isLowercaseRomajiLetter(_ item: WorkingEntry) -> Bool {
+            !item.isLiteralASCII && item.character.isASCII && item.character.isLetter
+        }
+
+        func isStrandedConsonant(_ c: Character, at idx: Int, count: Int) -> Bool {
+            if idx == count - 1 {
+                return finalizeTrailing
+            }
+            let nextItem = items[idx + 1]
+            if !isLowercaseRomajiLetter(nextItem) {
+                return true
+            }
+            let next = nextItem.character
+            if pureVowels.contains(next) { return false }
+            if c == next { return false } // sokuon e.g. "otto" -> "おっと"
+            if c == "t" && next == "c" { return false } // "otcha" -> "おっちゃ"
+            if Self.validRomajiPrefixes.contains(String([c, next])) { return false } // "otsu", "ocha", "oshi", "okya"
+            return true
+        }
+
+        func swapItems(_ a: Int, _ b: Int) {
+            let minStart = min(items[a].rawStart, items[b].rawStart)
+            let maxEnd = max(items[a].rawEnd, items[b].rawEnd)
+            items.swapAt(a, b)
+            items[a].rawStart = minStart
+            items[a].rawEnd = maxEnd
+            items[b].rawStart = minStart
+            items[b].rawEnd = maxEnd
+        }
+
+        var idx = 0
+        while idx < items.count {
+            // 1. Digraph/palatalized leading reversal: `C2 + C1 + V -> C1 + C2 + V` (e.g. "ykou" -> "kyou", "hsi" -> "shi", "stu" -> "tsu")
+            if idx + 2 < items.count,
+               isLowercaseRomajiLetter(items[idx]),
+               isLowercaseRomajiLetter(items[idx + 1]),
+               isLowercaseRomajiLetter(items[idx + 2]) {
+                let c2 = items[idx].character
+                let c1 = items[idx + 1].character
+                let v = items[idx + 2].character
+                let prevCanAttach = idx > 0 && isLowercaseRomajiLetter(items[idx - 1])
+                    && !pureVowels.contains(items[idx - 1].character)
+                    && items[idx - 1].character != "n"
+                if !prevCanAttach,
+                   (c2 == "y" || c2 == "h" || c2 == "s"),
+                   !pureVowels.contains(c1),
+                   pureVowels.contains(v),
+                   c2 != c1,
+                   !Self.validRomajiPrefixes.contains(String([c2, c1])),
+                   Self.romajiMap[String([c1, c2, v])] != nil {
+                    swapItems(idx, idx + 1)
+                    idx += 3
+                    continue
+                }
+            }
+
+            // 2. Digraph/palatalized trailing reversal: `C1 + V + C2 -> C1 + C2 + V` (e.g. "kay" -> "kya", "koy" -> "kyo", "sih" -> "shi", "tus" -> "tsu")
+            if idx + 2 < items.count,
+               isLowercaseRomajiLetter(items[idx]),
+               isLowercaseRomajiLetter(items[idx + 1]),
+               isLowercaseRomajiLetter(items[idx + 2]) {
+                let c1 = items[idx].character
+                let v = items[idx + 1].character
+                let c2 = items[idx + 2].character
+                if !pureVowels.contains(c1),
+                   c1 != "n",
+                   pureVowels.contains(v),
+                   (c2 == "y" || c2 == "h" || c2 == "s"),
+                   Self.romajiMap[String([c1, c2, v])] != nil,
+                   isStrandedConsonant(c2, at: idx + 2, count: items.count) {
+                    swapItems(idx + 1, idx + 2)
+                    idx += 3
+                    continue
+                }
+            }
+
+            // 3. Basic vowel + consonant reversal: `V + C -> C + V` (e.g. "ot" -> "to", "ak" -> "ka", "ok" -> "ko", "otki" -> "toki", "deus" -> "desu")
+            if idx + 1 < items.count,
+               isLowercaseRomajiLetter(items[idx]),
+               isLowercaseRomajiLetter(items[idx + 1]) {
+                let v = items[idx].character
+                let c = items[idx + 1].character
+                if pureVowels.contains(v), !pureVowels.contains(c), c != "n" {
+                    let isStandaloneVowel: Bool
+                    if idx == 0 {
+                        isStandaloneVowel = true
+                    } else if !isLowercaseRomajiLetter(items[idx - 1]) {
+                        isStandaloneVowel = true
+                    } else if pureVowels.contains(items[idx - 1].character) {
+                        isStandaloneVowel = true
+                    } else if items[idx - 1].character == "n" && idx >= 2 && isLowercaseRomajiLetter(items[idx - 2]) && items[idx - 2].character == "n" {
+                        isStandaloneVowel = true // after "nn" (ん)
+                    } else {
+                        isStandaloneVowel = false
+                    }
+
+                    if isStandaloneVowel,
+                       Self.romajiMap[String([c, v])] != nil,
+                       isStrandedConsonant(c, at: idx + 1, count: items.count) {
+                        swapItems(idx, idx + 1)
+                        idx += 2
+                        continue
+                    }
+                }
+            }
+
+            idx += 1
+        }
+        return items
+    }
+
+    public func segments(finalizeTrailingN: Bool, allowTransposition: Bool = true) -> [KanaSegment] {
+        let items = normalizedWorkingEntries(finalizeTrailing: finalizeTrailingN, allowTransposition: allowTransposition)
         var result: [KanaSegment] = []
-        let count = entries.count
+        let count = items.count
         var i = 0
+
+        func rangeOf(_ start: Int, _ end: Int) -> Range<Int> {
+            let lo = items[start].rawStart
+            let hi = items[end - 1].rawEnd
+            return min(lo, hi)..<max(lo + 1, hi)
+        }
 
         while i < count {
             // 1. Literal ASCII span (e.g. Shift+Letter inline English)
-            if entries[i].isLiteralASCII {
+            if items[i].isLiteralASCII {
                 var j = i + 1
-                while j < count && entries[j].isLiteralASCII {
+                while j < count && items[j].isLiteralASCII {
                     j += 1
                 }
-                let str = String(entries[i..<j].map(\.character))
-                result.append(KanaSegment(hiragana: str, katakana: str, rawRange: i..<j, isPendingRomaji: false))
+                let str = String(items[i..<j].map(\.character))
+                result.append(KanaSegment(hiragana: str, katakana: str, rawRange: rangeOf(i, j), isPendingRomaji: false))
                 i = j
                 continue
             }
 
-            let ch = entries[i].character
+            let ch = items[i].character
 
             // 2. Punctuation / digits / non-letters
             if let punct = Self.punctuationTable[ch] {
-                result.append(KanaSegment(hiragana: punct, katakana: punct, rawRange: i..<(i + 1), isPendingRomaji: false))
+                result.append(KanaSegment(hiragana: punct, katakana: punct, rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                 i += 1
                 continue
             }
             if !ch.isASCII || !ch.isLetter {
                 let s = String(ch)
-                result.append(KanaSegment(hiragana: s, katakana: s, rawRange: i..<(i + 1), isPendingRomaji: false))
+                result.append(KanaSegment(hiragana: s, katakana: s, rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                 i += 1
                 continue
             }
 
             // 3. Typo-friendly `m` before `b`, `p`, `m` -> `ん` (e.g. "shimbun" -> "しんぶん", "sampo" -> "さんぽ")
-            if ch == "m", i + 1 < count, !entries[i + 1].isLiteralASCII {
-                let next = entries[i + 1].character
+            if ch == "m", i + 1 < count, !items[i + 1].isLiteralASCII {
+                let next = items[i + 1].character
                 if next == "b" || next == "p" || next == "m" {
-                    result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: i..<(i + 1), isPendingRomaji: false))
+                    result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                     i += 1
                     continue
                 }
@@ -334,26 +469,25 @@ public struct RomajiComposer: Sendable {
 
             // 4. `n` rules (`nn` -> `ん`, `n'` -> `ん`, `n` + non-vowel/non-y -> `ん`, trailing `n` when finalized -> `ん`)
             if ch == "n" {
-                if i + 1 < count && !entries[i + 1].isLiteralASCII {
-                    let next = entries[i + 1].character
+                if i + 1 < count && !items[i + 1].isLiteralASCII {
+                    let next = items[i + 1].character
                     if next == "'" {
-                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: i..<(i + 2), isPendingRomaji: false))
+                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: rangeOf(i, i + 2), isPendingRomaji: false))
                         i += 2
                         continue
                     }
                     if next == "n" {
-                        // `nn` commits `ん` (standard JIS romaji: tanni -> たんい, annnai -> あんない)
-                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: i..<(i + 2), isPendingRomaji: false))
+                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: rangeOf(i, i + 2), isPendingRomaji: false))
                         i += 2
                         continue
                     }
                     if !Self.vowelsAndY.contains(next) {
-                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: i..<(i + 1), isPendingRomaji: false))
+                        result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                         i += 1
                         continue
                     }
                 } else if finalizeTrailingN {
-                    result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: i..<(i + 1), isPendingRomaji: false))
+                    result.append(KanaSegment(hiragana: "ん", katakana: "ン", rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                     i += 1
                     continue
                 }
@@ -361,43 +495,42 @@ public struct RomajiComposer: Sendable {
 
             // 5. Fast-typing typo rescue: `sh` + consonant (like `t` in "deshta" / "mashta") -> `し`
             if ch == "s", i + 2 < count,
-               !entries[i + 1].isLiteralASCII, entries[i + 1].character == "h",
-               !entries[i + 2].isLiteralASCII {
-                let third = entries[i + 2].character
+               !items[i + 1].isLiteralASCII, items[i + 1].character == "h",
+               !items[i + 2].isLiteralASCII {
+                let third = items[i + 2].character
                 if third == "t" || third == "m" || third == "k" || third == "n" {
-                    result.append(KanaSegment(hiragana: "し", katakana: "シ", rawRange: i..<(i + 2), isPendingRomaji: false))
+                    result.append(KanaSegment(hiragana: "し", katakana: "シ", rawRange: rangeOf(i, i + 2), isPendingRomaji: false))
                     i += 2
                     continue
                 }
             }
 
             // 6. Double / Triple consonant sokuon (`っ`), e.g. "kka" -> "っか", accidental triple "kkka" -> single "っか"
-            if Self.sokuonConsonants.contains(ch), i + 1 < count, !entries[i + 1].isLiteralASCII, entries[i + 1].character == ch {
+            if Self.sokuonConsonants.contains(ch), i + 1 < count, !items[i + 1].isLiteralASCII, items[i + 1].character == ch {
                 var runEnd = i + 1
-                while runEnd < count && !entries[runEnd].isLiteralASCII && entries[runEnd].character == ch {
+                while runEnd < count && !items[runEnd].isLiteralASCII && items[runEnd].character == ch {
                     runEnd += 1
                 }
-                // Collapse 2 or 3 identical consonants before a continuing letter into one `っ` + last consonant
                 if runEnd < count && (runEnd - i) <= 3 {
-                    result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: i..<(runEnd - 1), isPendingRomaji: false))
+                    result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: rangeOf(i, runEnd - 1), isPendingRomaji: false))
                     i = runEnd - 1
                     continue
                 } else {
-                    result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: i..<(i + 1), isPendingRomaji: false))
+                    result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                     i += 1
                     continue
                 }
             }
             // `tch` -> `っち` (e.g. "matcha" -> "まっちゃ")
             if ch == "t", i + 2 < count,
-               !entries[i + 1].isLiteralASCII, entries[i + 1].character == "c",
-               !entries[i + 2].isLiteralASCII, entries[i + 2].character == "h" {
-                result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: i..<(i + 1), isPendingRomaji: false))
+               !items[i + 1].isLiteralASCII, items[i + 1].character == "c",
+               !items[i + 2].isLiteralASCII, items[i + 2].character == "h" {
+                result.append(KanaSegment(hiragana: "っ", katakana: "ッ", rawRange: rangeOf(i, i + 1), isPendingRomaji: false))
                 i += 1
                 continue
             }
 
-            // 7. Longest-match Romaji syllable lookup (up to 4 chars, e.g. "ltsu", "xtsu", "kya", "shi", "ka", "a")
+            // 7. Longest-match Romaji syllable lookup (up to 4 chars)
             var matched = false
             let maxLen = min(4, count - i)
             for len in stride(from: maxLen, through: 1, by: -1) {
@@ -405,11 +538,11 @@ public struct RomajiComposer: Sendable {
                 var key = String()
                 key.reserveCapacity(len)
                 for offset in 0..<len {
-                    if entries[i + offset].isLiteralASCII {
+                    if items[i + offset].isLiteralASCII {
                         sliceValid = false
                         break
                     }
-                    key.append(entries[i + offset].character)
+                    key.append(items[i + offset].character)
                 }
                 guard sliceValid else { continue }
                 if let pair = Self.romajiMap[key] {
@@ -417,7 +550,7 @@ public struct RomajiComposer: Sendable {
                         KanaSegment(
                             hiragana: pair.hira,
                             katakana: pair.kata,
-                            rawRange: i..<(i + len),
+                            rawRange: rangeOf(i, i + len),
                             isPendingRomaji: false
                         )
                     )
@@ -432,20 +565,20 @@ public struct RomajiComposer: Sendable {
             var pendingLen = 1
             while i + pendingLen < count,
                   pendingLen < 3,
-                  !entries[i + pendingLen].isLiteralASCII {
-                let candidatePrefix = String(entries[i...(i + pendingLen)].map(\.character))
+                  !items[i + pendingLen].isLiteralASCII {
+                let candidatePrefix = String(items[i...(i + pendingLen)].map(\.character))
                 if Self.validRomajiPrefixes.contains(candidatePrefix) {
                     pendingLen += 1
                 } else {
                     break
                 }
             }
-            let pendingStr = String(entries[i..<(i + pendingLen)].map(\.character))
+            let pendingStr = String(items[i..<(i + pendingLen)].map(\.character))
             result.append(
                 KanaSegment(
                     hiragana: pendingStr,
                     katakana: pendingStr,
-                    rawRange: i..<(i + pendingLen),
+                    rawRange: rangeOf(i, i + pendingLen),
                     isPendingRomaji: true
                 )
             )

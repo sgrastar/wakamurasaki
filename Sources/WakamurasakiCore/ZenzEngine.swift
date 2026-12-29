@@ -535,7 +535,7 @@ public final class ZenzEngine: @unchecked Sendable {
         return scores
     }
 
-    private static let trailingPunctSet: Set<Character> = ["!", "！", "?", "？", "。", "、", ".", ","]
+    private static let trailingPunctSet: Set<Character> = ["!", "！", "?", "？", "。", "、", ".", ",", ")", "）", "]", "」"]
 
     private static func endsWithPunctuation(_ text: String) -> Bool {
         guard let last = text.last else { return false }

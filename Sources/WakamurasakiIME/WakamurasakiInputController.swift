@@ -11,16 +11,18 @@ public final class WakamurasakiInputController: IMKInputController {
     private var hadMarkedText: Bool = false
 
     private func ensureSession() -> ConversionSession {
+        let runtime = WakamurasakiRuntime.shared
         if let session {
+            session.liveConversionEnabled = runtime.liveConversionEnabled
             return session
         }
-        let runtime = WakamurasakiRuntime.shared
         let created = ConversionSession(
             engine: runtime.engine,
             learningStore: runtime.learningStore,
             userDictionary: runtime.userDictionary,
             systemDictionary: runtime.systemDictionary
         )
+        created.liveConversionEnabled = runtime.liveConversionEnabled
         self.session = created
         return created
     }
@@ -39,6 +41,7 @@ public final class WakamurasakiInputController: IMKInputController {
                     userDictionary: runtime.userDictionary,
                     systemDictionary: runtime.systemDictionary
                 )
+                upgraded.liveConversionEnabled = runtime.liveConversionEnabled
                 if mode == .ascii {
                     _ = upgraded.handle(.switchToASCII)
                 }
@@ -152,6 +155,12 @@ public final class WakamurasakiInputController: IMKInputController {
         menu.addItem(enItem)
 
         menu.addItem(.separator())
+        let liveItem = NSMenuItem(title: "ライブ変換", action: #selector(toggleLiveConversion(_:)), keyEquivalent: "")
+        liveItem.target = self
+        liveItem.state = WakamurasakiRuntime.shared.liveConversionEnabled ? .on : .off
+        menu.addItem(liveItem)
+
+        menu.addItem(.separator())
         let dictWindowItem = NSMenuItem(title: "ユーザー辞書を編集…", action: #selector(openUserDictionaryWindow(_:)), keyEquivalent: "")
         dictWindowItem.target = self
         menu.addItem(dictWindowItem)
@@ -177,6 +186,17 @@ public final class WakamurasakiInputController: IMKInputController {
         let sess = ensureSession()
         let res = sess.handle(.switchToASCII)
         if let activeClient { applyResult(res, to: activeClient) }
+    }
+
+    @objc private func toggleLiveConversion(_ sender: Any?) {
+        let runtime = WakamurasakiRuntime.shared
+        runtime.liveConversionEnabled.toggle()
+        let sess = ensureSession()
+        sess.liveConversionEnabled = runtime.liveConversionEnabled
+        if let activeClient, sess.currentRenderState().phase != .idle {
+            let state = sess.currentRenderState()
+            applyResult(KeyActionResult(handled: true, committedText: nil, renderState: state), to: activeClient)
+        }
     }
 
     @objc private func saveHistoryNow(_ sender: Any?) {
@@ -226,7 +246,7 @@ public final class WakamurasakiInputController: IMKInputController {
             replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
         )
 
-        if state.phase == .converting && !state.candidates.isEmpty {
+        if !state.candidates.isEmpty && (state.phase == .converting || state.phase == .composing) {
             var lineRect = NSRect.zero
             _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
             let cands = state.candidates
@@ -234,13 +254,9 @@ public final class WakamurasakiInputController: IMKInputController {
             Task { @MainActor [weak self] in
                 CandidatePanel.shared.onSelectCandidate = { [weak self] clickedIdx in
                     guard let self, let activeClient = self.activeClient else { return }
-                    let digitChar = Character(String((clickedIdx % 9) + 1))
-                    // Commit clicked candidate via number selection if on first page, or step to it
                     let sess = self.ensureSession()
-                    if clickedIdx < 9 {
-                        let clickRes = sess.handle(.character(digitChar, shiftHeld: false))
-                        self.applyResult(clickRes, to: activeClient)
-                    }
+                    let clickRes = sess.commitCandidate(at: clickedIdx)
+                    self.applyResult(clickRes, to: activeClient)
                 }
                 CandidatePanel.shared.show(candidates: cands, selectedIndex: selIdx, cursorRect: lineRect)
             }

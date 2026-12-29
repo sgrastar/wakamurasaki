@@ -7,12 +7,27 @@ import WakamurasakiCore
 public final class WakamurasakiRuntime: @unchecked Sendable {
     public static let shared = WakamurasakiRuntime()
 
+    private static let liveConversionDefaultsKey = "liveConversionEnabled"
+
     public let learningStore: LearningStore
     public let userDictionary: UserDictionary
     private let lock = NSLock()
     private var loadedEngine: ZenzEngine?
     private var loadedSystemDict: SystemDictionary?
     private var loadAttempted = false
+
+    /// Persisted user preference for Live Conversion (defaults to `true`).
+    public var liveConversionEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.liveConversionDefaultsKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: Self.liveConversionDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.liveConversionDefaultsKey)
+        }
+    }
 
     private init() {
         self.learningStore = LearningStore()

@@ -240,4 +240,158 @@ final class ZenzEngineTests: XCTestCase {
         XCTAssertEqual(topCandidate(for: "hashi", context: "お椀と"), "箸")
         XCTAssertEqual(topCandidate(for: "hashi", context: "川に架かる"), "橋")
     }
+
+    func testLiveConversionAndAlwaysVisibleCandidates() throws {
+        let engine = try loadEngine()
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sysDict = try XCTUnwrap(SystemDictionary(url: repoRoot.appendingPathComponent("Resources/Model/system_dictionary.bin")))
+        let session = ConversionSession(engine: engine, systemDictionary: sysDict)
+        XCTAssertTrue(session.liveConversionEnabled)
+
+        // 1. Typing "kyoutod" shows live-converted "京都d" inline AND keeps candidate list populated during `.composing`
+        for ch in "kyoutod" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        let midRomajiState = session.currentRenderState()
+        XCTAssertEqual(midRomajiState.phase, .composing)
+        XCTAssertEqual(midRomajiState.markedText, "京都d")
+        XCTAssertFalse(midRomajiState.candidates.isEmpty)
+
+        // 2. Completing "ehataraku" -> "京都で働く" without pressing Space, and Enter commits "京都で働く" directly!
+        for ch in "ehataraku" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        let fullLiveState = session.currentRenderState()
+        XCTAssertEqual(fullLiveState.phase, .composing)
+        XCTAssertEqual(fullLiveState.markedText, "京都で働く")
+        XCTAssertEqual(fullLiveState.candidates.first?.surface, "京都で働く")
+
+        let enterCommit = session.handle(.enter)
+        XCTAssertEqual(enterCommit.committedText, "京都で働く")
+        XCTAssertEqual(enterCommit.renderState.phase, .idle)
+
+        // 3. Trailing single 'n' ("nihon") previews "日本" live, and continuing with "go" seamlessly updates to "日本語"
+        for ch in "nihon" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        XCTAssertEqual(session.currentRenderState().markedText, "日本")
+        for ch in "go" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        XCTAssertEqual(session.currentRenderState().markedText, "日本語")
+        XCTAssertEqual(session.handle(.enter).committedText, "日本語")
+
+        // 4. For <=3-character words (e.g. "hashi", "hoshina"), Hiragana & Katakana sit right at #2 and #3,
+        //    so pressing Space once highlights Hiragana ("はし"), twice highlights Katakana ("ハシ"), third time highlights #2 Kanji ("箸")!
+        session.reset()
+        for ch in "hashi" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        XCTAssertEqual(session.currentRenderState().markedText, "橋")
+        let space1 = session.handle(.space(shiftHeld: false))
+        XCTAssertEqual(space1.renderState.phase, .converting)
+        XCTAssertEqual(space1.renderState.selectedCandidateIndex, 1)
+        XCTAssertEqual(space1.renderState.markedText, "はし")
+
+        let space2 = session.handle(.space(shiftHeld: false))
+        XCTAssertEqual(space2.renderState.markedText, "ハシ")
+
+        let space3 = session.handle(.space(shiftHeld: false))
+        XCTAssertEqual(space3.renderState.markedText, "箸")
+
+        // Verify 3-character reading "hoshina" ("ほしな") places ["保科", "ほしな", "ホシナ", ...] at top 3
+        session.reset()
+        for ch in "hoshina" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        let hoshinaTop3 = Array(session.currentRenderState().candidates.prefix(3).map(\.surface))
+        XCTAssertEqual(hoshinaTop3, ["保科", "ほしな", "ホシナ"])
+
+        // 5. Turning Live Conversion OFF restores traditional hiragana composing + empty candidate list until Space
+        session.reset()
+        session.liveConversionEnabled = false
+        for ch in "kyouto" {
+            _ = session.handle(.character(ch, shiftHeld: false))
+        }
+        let manualState = session.currentRenderState()
+        XCTAssertEqual(manualState.markedText, "きょうと")
+        XCTAssertTrue(manualState.candidates.isEmpty)
+        XCTAssertEqual(session.handle(.enter).committedText, "きょうと")
+    }
+
+    func testKeystrokeOrderReversalAndSafety() throws {
+        let engine = try loadEngine()
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sysDict = try XCTUnwrap(SystemDictionary(url: repoRoot.appendingPathComponent("Resources/Model/system_dictionary.bin")))
+        let session = ConversionSession(engine: engine, systemDictionary: sysDict)
+
+        func typeAndReadLive(_ romaji: String) -> String {
+            session.reset()
+            for ch in romaji {
+                _ = session.handle(.character(ch, shiftHeld: false))
+            }
+            return session.currentRenderState().markedText
+        }
+
+        // 1. Reversed vowel+consonant slips ("ot" -> "と", "ak" -> "か", "ok" -> "こ")
+        XCTAssertEqual(typeAndReadLive("ot"), "と")
+        XCTAssertEqual(session.handle(.enter).committedText, "と")
+
+        XCTAssertEqual(typeAndReadLive("ak"), "か")
+        XCTAssertEqual(typeAndReadLive("ok"), "こ")
+
+        // 2. Continuing after "ot" into valid words ("oto" -> "音", "otto" -> "夫", "otsukaresama" -> "お疲れ様") MUST NOT break!
+        session.reset()
+        _ = session.handle(.character("o", shiftHeld: false))
+        _ = session.handle(.character("t", shiftHeld: false))
+        XCTAssertEqual(session.currentRenderState().markedText, "と") // tentative while at "ot"
+        _ = session.handle(.character("o", shiftHeld: false))
+        XCTAssertEqual(session.currentRenderState().markedText, "音") // seamlessly resolves "oto" -> "おと" -> "音"!
+
+        var comp = RomajiComposer()
+        for ch in "otto" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "おっと")
+
+        comp.clear()
+        for ch in "otsukaresama" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "おつかれさま")
+
+        comp.clear()
+        for ch in "aka" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "あか")
+
+        comp.clear()
+        for ch in "oka" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "おか")
+
+        // 3. Mid-word & cluster order reversals ("otki" -> "とき", "koot" -> "こと", "deus" -> "です", "ykou" -> "きょう")
+        comp.clear()
+        for ch in "otki" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "とき")
+
+        comp.clear()
+        for ch in "koot" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "こと")
+
+        comp.clear()
+        for ch in "deus" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "です")
+
+        comp.clear()
+        for ch in "ykou" { comp.insert(ch) }
+        XCTAssertEqual(comp.hiraganaString(), "きょう")
+
+        // 4. Arrow symbol candidates on "->" ("ー>") include →, ↑, ↓, ← at top 4
+        session.reset()
+        _ = session.handle(.character("-", shiftHeld: false))
+        _ = session.handle(.character(">", shiftHeld: true))
+        let arrowTop4 = Array(session.currentRenderState().candidates.prefix(4).map(\.surface))
+        XCTAssertEqual(arrowTop4, ["→", "↑", "↓", "←"])
+    }
 }
